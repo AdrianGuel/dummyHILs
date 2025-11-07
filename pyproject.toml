@@ -1,0 +1,20 @@
+[project]
+name = "dummyhils"
+version = "0.1.0"
+description = "examples to test HIL toymodels"
+authors = [
+    {name = "Adrian Guel"}
+]
+readme = "README.md"
+requires-python = ">=3.13"
+dependencies = [
+    "serial (>=0.0.97,<0.0.98)",
+    "matplotlib (>=3.10.7,<4.0.0)",
+    "pyserial (>=3.5,<4.0)"
+]
+
+
+[build-system]
+requires = ["poetry-core>=2.0.0,<3.0.0"]
+build-backend = "poetry.core.masonry.api"
+package-mode = false
