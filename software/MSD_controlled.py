@@ -1,133 +1,230 @@
-import serial
-import time
+"""Controlador Python para el sistema masa-resorte-amortiguador.
+
+Se conecta con el sketch Arduino "MSD_controlled.ino" y envía una fuerza de
+control calculada mediante un PID en forma recursiva. El sketch de Arduino usa
+el mismo modelo y la misma integración RK4 que "MSD.ino", pero admite una
+fuerza externa que se actualiza en cada paso de muestreo.
+"""
+
+from __future__ import annotations
+
+import argparse
 import csv
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Iterable, Optional
+
 import matplotlib.pyplot as plt
+import serial
 
-SERIAL_PORT = "COM3"     # cámbialo
-BAUDRATE = 115200
-SAVE_FILE = "msd_data.csv"
+DEFAULT_PORT = "COM3"  # cámbialo por el puerto correcto en tu sistema
+DEFAULT_BAUDRATE = 115200
+DEFAULT_DT = 0.01  # debe coincidir con el dt del sketch (10 ms)
+DEFAULT_SIM_TIME = 2.0
 
-REF_POS = 1.0           # [m]
-DT = 0.01                # debe coincidir con Arduino
-SIM_TIME = 20.0          # <-- límite de simulación en segundos
 
-# PID params
-kp = 0.2
-ki = 0.1
-kd = 0.3
+@dataclass
+class PIDGains:
+    kp: float
+    ki: float
+    kd: float
 
-q0 = kp + kd/DT + ki*DT
-q1 = -kp - 2.0*kd/DT
-q2 = kd/DT
 
-def main():
-    print("Opening serial...")
-    ser = serial.Serial(SERIAL_PORT, BAUDRATE, timeout=1)
-    time.sleep(2)
-    ser.flushInput()
+class RecursivePID:
+    """Implementación de un PID discreto en forma recursiva.
 
-    print("Sending START...")
-    ser.write(b"START\n")
+    La ecuación de control es:
+        u[k] = u[k-1] + q0*e[k] + q1*e[k-1] + q2*e[k-2]
+    donde los coeficientes q dependen de las ganancias y del tiempo de muestreo.
+    """
 
-    # PID history
-    e_k  = 0.0
-    e_k1 = 0.0
-    e_k2 = 0.0
-    u_k  = 0.0
-    u_k1 = 0.0
+    def __init__(
+        self,
+        gains: PIDGains,
+        dt: float,
+        u_limits: Optional[Iterable[float]] = None,
+    ) -> None:
+        if dt <= 0.0:
+            raise ValueError("El tiempo de muestreo dt debe ser positivo")
 
-    # data histories
-    t_data, x_data, v_data, u_data = [], [], [], []
+        self.gains = gains
+        self.dt = dt
+        self.q0 = gains.kp + gains.kd / dt + gains.ki * dt
+        self.q1 = -gains.kp - 2.0 * gains.kd / dt
+        self.q2 = gains.kd / dt
 
-    f = open(SAVE_FILE, mode='w', newline='')
-    writer = csv.writer(f)
-    writer.writerow(["t","x","v","u","e"])
+        if u_limits is not None:
+            u_min, u_max = list(u_limits)
+        else:
+            u_min, u_max = float("-inf"), float("inf")
 
+        self.u_min = u_min
+        self.u_max = u_max
+
+        self.reset()
+
+    def reset(self) -> None:
+        self.e_k1 = 0.0
+        self.e_k2 = 0.0
+        self.u_k1 = 0.0
+
+    def update(self, error: float) -> float:
+        u = self.u_k1 + self.q0 * error + self.q1 * self.e_k1 + self.q2 * self.e_k2
+
+        # Saturación simple
+        if u > self.u_max:
+            u = self.u_max
+        elif u < self.u_min:
+            u = self.u_min
+
+        # Preparar para la siguiente iteración
+        self.e_k2 = self.e_k1
+        self.e_k1 = error
+        self.u_k1 = u
+        return u
+
+
+def wait_for_ready(ser: serial.Serial, timeout: float = 5.0) -> bool:
+    """Espera a que el Arduino envíe la cadena "ready"."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        line = ser.readline().decode("utf-8", errors="ignore").strip()
+        if not line:
+            continue
+        if line.lower() == "ready":
+            return True
+    return False
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Control del MSD por puerto serial")
+    parser.add_argument("--port", default=DEFAULT_PORT, help="Puerto serial del Arduino")
+    parser.add_argument("--baudrate", type=int, default=DEFAULT_BAUDRATE, help="Baudrate")
+    parser.add_argument("--dt", type=float, default=DEFAULT_DT, help="Tiempo de muestreo [s]")
+    parser.add_argument("--sim-time", type=float, default=DEFAULT_SIM_TIME, help="Duración máxima de la simulación [s]")
+    parser.add_argument("--ref", type=float, default=10.0, help="Referencia de posición [m]")
+    parser.add_argument("--kp", type=float, default=2.0, help="Ganancia proporcional")
+    parser.add_argument("--ki", type=float, default=0.0, help="Ganancia integral")
+    parser.add_argument("--kd", type=float, default=0.0, help="Ganancia derivativa")
+    parser.add_argument("--u-min", type=float, default=-100000.0, help="Límite inferior de la fuerza de control")
+    parser.add_argument("--u-max", type=float, default=100000.0, help="Límite superior de la fuerza de control")
+    parser.add_argument(
+        "--output",
+        type=Path,
+        default=Path("msd_data.csv"),
+        help="Archivo CSV donde guardar los datos",
+    )
+    return parser.parse_args()
+
+
+def configure_plot(ref: float):
     plt.ion()
-    fig, (ax1, ax2) = plt.subplots(2,1, figsize=(7,6), sharex=True)
+    fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(8, 6), sharex=True)
 
-    line_x, = ax1.plot([], [], label='x (m)')
-    ax1.axhline(REF_POS, linestyle='--', label='ref')
+    line_x, = ax1.plot([], [], label="x (m)")
+    ax1.axhline(ref, linestyle="--", color="C1", label="ref")
     ax1.set_ylabel("x [m]")
     ax1.grid(True)
-    ax1.legend()
+    ax1.legend(loc="upper right")
 
-    line_u, = ax2.plot([], [], label='u (N)')
+    line_u, = ax2.plot([], [], label="u (N)")
     ax2.set_ylabel("u [N]")
-    ax2.set_xlabel("time [s]")
+    ax2.set_xlabel("tiempo [s]")
     ax2.grid(True)
-    ax2.legend()
+    ax2.legend(loc="upper right")
 
-    start_wall = time.time()
+    return fig, ax1, ax2, line_x, line_u
 
-    try:
-        while True:
-            # 1) optional stop by time
-            if len(t_data) > 0 and t_data[-1] >= SIM_TIME:
-                print("Reached simulation time limit.")
-                break
 
-            line_raw = ser.readline().decode('utf-8').strip()
-            if not line_raw:
-                continue
+def main() -> None:
+    args = parse_args()
+    gains = PIDGains(args.kp, args.ki, args.kd)
+    controller = RecursivePID(gains, args.dt, u_limits=(args.u_min, args.u_max))
 
-            if line_raw.startswith("t,"):
-                continue
+    print(f"Abriendo puerto serial {args.port} @ {args.baudrate} baudios ...")
+    with serial.Serial(args.port, args.baudrate, timeout=0.1) as ser:
+        # El Arduino se reinicia al abrir el puerto; esperar un momento
+        time.sleep(2.0)
+        ser.reset_input_buffer()
+        ser.reset_output_buffer()
 
-            parts = line_raw.split(',')
-            if len(parts) != 3:
-                continue
+        print("Esperando a que Arduino envíe 'ready' ...")
+        if not wait_for_ready(ser):
+            raise RuntimeError("No se recibió 'ready' desde el Arduino a tiempo")
 
-            try:
-                t = float(parts[0])
-                x = float(parts[1])
-                v = float(parts[2])
-            except ValueError:
-                continue
+        print("Enviando 'START' ...")
+        ser.write(b"START\n")
 
-            # 2) PID
-            e_k = REF_POS - x
-            u_k = u_k1 + q0*e_k + q1*e_k1 + q2*e_k2
+        # Configuración de logging y gráficas
+        args.output.parent.mkdir(parents=True, exist_ok=True)
+        csv_file = args.output.open("w", newline="")
+        writer = csv.writer(csv_file)
+        writer.writerow(["t", "x", "v", "u", "error"])
 
-            # saturate
-            u_min, u_max = -500.0, 500.0
-            u_k = max(min(u_k, u_max), u_min)
+        fig, ax1, ax2, line_x, line_u = configure_plot(args.ref)
 
-            # send control to Arduino
-            ser.write(f"U,{u_k}\n".encode('utf-8'))
+        t_data: list[float] = []
+        x_data: list[float] = []
+        u_data: list[float] = []
 
-            # store
-            t_data.append(t)
-            x_data.append(x)
-            v_data.append(v)
-            u_data.append(u_k)
-            writer.writerow([t, x, v, u_k, e_k])
-            f.flush()
+        try:
+            while True:
+                if t_data and t_data[-1] >= args.sim_time:
+                    print("Tiempo máximo de simulación alcanzado")
+                    break
 
-            # shift PID histories
-            e_k2 = e_k1
-            e_k1 = e_k
-            u_k1 = u_k
+                line = ser.readline().decode("utf-8", errors="ignore").strip()
+                if not line:
+                    continue
+                if line == "t,x,v":
+                    # encabezado
+                    continue
 
-            # 3) update plots
-            line_x.set_data(t_data, x_data)
-            line_u.set_data(t_data, u_data)
+                parts = line.split(",")
+                if len(parts) != 3:
+                    continue
 
-            if len(t_data) > 1:
-                ax1.set_xlim(t_data[0], t_data[-1])
-                ax1.relim(); ax1.autoscale_view()
-                ax2.set_xlim(t_data[0], t_data[-1])
-                ax2.relim(); ax2.autoscale_view()
+                try:
+                    t = float(parts[0])
+                    x = float(parts[1])
+                    v = float(parts[2])
+                except ValueError:
+                    continue
 
-            plt.pause(0.001)
+                error = args.ref - x
+                u = controller.update(error)
+                command = f"U,{u}\n".encode("utf-8")
+                ser.write(command)
 
-    except KeyboardInterrupt:
-        print("Stopped by user.")
+                t_data.append(t)
+                x_data.append(x)
+                u_data.append(u)
+                writer.writerow([t, x, v, u, error])
+                csv_file.flush()
 
-    f.close()
-    ser.close()
+                line_x.set_data(t_data, x_data)
+                line_u.set_data(t_data, u_data)
+
+                if len(t_data) > 1:
+                    ax1.set_xlim(t_data[0], t_data[-1])
+                    ax1.relim()
+                    ax1.autoscale_view()
+
+                    ax2.set_xlim(t_data[0], t_data[-1])
+                    ax2.relim()
+                    ax2.autoscale_view()
+
+                plt.pause(0.001)
+
+        except KeyboardInterrupt:
+            print("Simulación interrumpida por el usuario")
+        finally:
+            csv_file.close()
+
     plt.ioff()
     plt.show()
+
 
 if __name__ == "__main__":
     main()

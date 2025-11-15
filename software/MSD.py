@@ -19,6 +19,8 @@ t_data = []
 x_data = []
 v_data = []
 
+data_lock = threading.Lock()
+
 running = True   # flag global para el hilo
 
 
@@ -50,10 +52,11 @@ def serial_reader(ser):
             except ValueError:
                 continue
 
-            # guardar en memoria
-            t_data.append(t)
-            x_data.append(x)
-            v_data.append(v)
+            # guardar en memoria (protegido contra condiciones de carrera)
+            with data_lock:
+                t_data.append(t)
+                x_data.append(x)
+                v_data.append(v)
 
             # guardar en archivo
             writer.writerow([t, x, v])
@@ -99,13 +102,23 @@ def main():
 
     try:
         while running:
-            if len(t_data) > 0:
-                line_x.set_data(t_data, x_data)
-                line_v.set_data(t_data, v_data)
+            with data_lock:
+                if len(t_data) > 0:
+                    t_copy = list(t_data)
+                    x_copy = list(x_data)
+                    v_copy = list(v_data)
+                else:
+                    t_copy = []
+                    x_copy = []
+                    v_copy = []
+
+            if t_copy:
+                line_x.set_data(t_copy, x_copy)
+                line_v.set_data(t_copy, v_copy)
 
                 # ajustar límites a TODO el historial
-                tmin = t_data[0]
-                tmax = t_data[-1]
+                tmin = t_copy[0]
+                tmax = t_copy[-1]
                 ax1.set_xlim(tmin, tmax)
                 ax2.set_xlim(tmin, tmax)
 
