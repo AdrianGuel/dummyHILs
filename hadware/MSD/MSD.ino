@@ -4,6 +4,7 @@
 const float m = 1.0f;      // masa [kg]
 const float c = 0.2f;      // amortiguamiento [N·s/m]
 const float k = 1.0f;      // rigidez [N/m]
+const float p = 0.5f;       // resorte no lineal
 
 // Paso de integración
 const float dt = 0.01f;    // 10 ms = 100 Hz
@@ -30,7 +31,10 @@ void setup() {
 //
 void massSpringDamperDeriv(float x, float v, float &dxdt, float &dvdt) {
   dxdt = v;
-  dvdt = -(c/m) * v - (k/m) * x;
+
+  // float absx = fabs(x);
+  // float spring = k * pow(absx, p - 1) * x;  // k |x|^{p-1} x
+  dvdt = -(c/m) * v - (1.0f/m) *k*x;
 }
 
 void loop() {
